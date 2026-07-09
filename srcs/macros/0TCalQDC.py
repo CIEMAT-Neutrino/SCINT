@@ -40,7 +40,12 @@ amplification = dict(zip(info["CHAN_TOTAL"], info["CHAN_AMPLI"]))
 vbias = {}
 if check_key(info, "CALIB_VBIAS"):
     vbias = dict(zip(info["CALIB_RUNS"], info["CALIB_VBIAS"]))
-cal_points = {}  # {(ch, "QDC"/"ADC"): [(vbias, Ge, Ge_err), ...]}
+# Light source of each calibration run (CALIB_SOURCE, same order as CALIB_RUNS),
+# to fit one calibration curve per source and channel
+vsource = {}
+if check_key(info, "CALIB_SOURCE"):
+    vsource = dict(zip(info["CALIB_RUNS"], info["CALIB_SOURCE"]))
+cal_points = {}  # {(ch, source, "QDC"/"ADC"): [(vbias, Ge, Ge_err), ...]}
 
 for run, ch in product(my_runs["NRun"], my_runs["NChannel"]):
     if check_key(my_runs[run][ch], "Energy") == False:
@@ -63,77 +68,79 @@ for run, ch in product(my_runs["NRun"], my_runs["NChannel"]):
     # consecutive peak centers, which is robust against the pedestal peak being
     # clipped at E=0 (channels where the baseline pushes the pedestal below zero)
     data = energy[energy != 0xFFFF]  # 0xFFFF marks under/overflow of the QDC gate
-    if data.size == 0 or np.count_nonzero(data) < 0.01 * len(data):
-        rprint(
-            f"[yellow]Run {run} ch {ch}: QDC Energy is ~all zeros or overflow. Skipping QDC calibration.[/yellow]"
-        )
-        continue
-    ypbot, yptop = np.percentile(data, percentile)
-    ypad = 0.2 * (yptop - ypbot)
-    data = data[(data >= ypbot - ypad) * (data <= yptop + ypad)]
-    # Integer-valued spectrum: align the binning with the channel grid
-    width = max(1, int(np.ceil((data.max() - data.min()) / 400)))
-    bins = np.arange(data.min() - 0.5, data.max() + width + 0.5, width)
-    counts, bins = np.histogram(data, bins=bins)
-
+    qdc_ok = not (data.size == 0 or np.count_nonzero(data) < 0.01 * len(data))
+    run_group = vsource.get(get_run_name(run), "ALL")
     gain_qdc, gain_qdc_err, snr_qdc, ge_qdc, ge_qdc_err = None, None, None, None, None
-    fig_gain, ax = plt.subplots(1, 1, figsize=(8, 6))
-    add_grid(ax)
-    center_bins = (bins[:-1] + bins[1:]) / 2
-    ax.hist(
-        center_bins,
-        bins,
-        weights=counts,
-        histtype="step",
-        lw=2,
-        color=colors[0],
-        align="mid",
-        zorder=1,
-    )
-    try:
-        popt, pcov = calibration_fit_plot(
-            ax, counts, bins, OPT={}, debug=user_input["debug"]
-        )
-    except (RuntimeError, ValueError, IndexError, TypeError) as e:
-        popt = []
-        rprint(f"[yellow]Run {run} ch {ch}: QDC gain fit failed ({e}).[/yellow]")
-    centers = np.sort(np.asarray(popt[0::3], dtype=float))
-    if len(centers) >= 2:
-        seps = np.diff(centers)
-        gain_qdc = np.median(seps)
-        gain_qdc_err = np.std(seps) / np.sqrt(len(seps))
-        snr_qdc = spe_snr(popt)
-        ge_qdc = gain_qdc * QDC_DIVISOR * adc2C / E_CHARGE
-        ge_qdc_err = gain_qdc_err * QDC_DIVISOR * adc2C / E_CHARGE
-        fig_gain.suptitle(
-            title + " - QDC calibration (gain {:.1f} ch/PE)".format(gain_qdc)
-        )
-        # Persist the QDC calibration next to the 04Calibration output
-        update_yaml_file(
-            f"{ana_cal_path}/run{get_run_name(run)}/ch{ch}/qdc_calibration_run{get_run_name(run)}_ch{ch}.yml",
-            {
-                "popt": np.asarray(popt, dtype=float).tolist(),
-                "pcov": np.asarray(pcov, dtype=float).tolist(),
-                "gain": float(gain_qdc),
-                "gain_err": float(gain_qdc_err),
-                "snr": None if snr_qdc is None else float(snr_qdc),
-                "gain_electrons": float(ge_qdc),
-                "gain_electrons_err": float(ge_qdc_err),
-            },
-            debug=user_input["debug"],
-        )
-        if get_run_name(run) in vbias:
-            cal_points.setdefault((ch, "QDC"), []).append(
-                (vbias[get_run_name(run)], ge_qdc, ge_qdc_err)
-            )
-    else:
+    if not qdc_ok:
         rprint(
-            f"[yellow]Run {run} ch {ch}: not enough QDC peaks fitted to compute a gain.[/yellow]"
+            f"[yellow]Run {run} ch {ch}: QDC Energy is ~all zeros or overflow. Skipping QDC calibration (the ADC gain is still collected).[/yellow]"
         )
-        fig_gain.suptitle(title + " - QDC calibration")
-    fig_gain.supxlabel("QDC Energy (ADC ch)")
-    fig_gain.supylabel("Counts")
-    figures["QDC_Calibration"] = fig_gain
+    else:
+        ypbot, yptop = np.percentile(data, percentile)
+        ypad = 0.2 * (yptop - ypbot)
+        data = data[(data >= ypbot - ypad) * (data <= yptop + ypad)]
+        # Integer-valued spectrum: align the binning with the channel grid
+        width = max(1, int(np.ceil((data.max() - data.min()) / 400)))
+        bins = np.arange(data.min() - 0.5, data.max() + width + 0.5, width)
+        counts, bins = np.histogram(data, bins=bins)
+
+        fig_gain, ax = plt.subplots(1, 1, figsize=(8, 6))
+        add_grid(ax)
+        center_bins = (bins[:-1] + bins[1:]) / 2
+        ax.hist(
+            center_bins,
+            bins,
+            weights=counts,
+            histtype="step",
+            lw=2,
+            color=colors[0],
+            align="mid",
+            zorder=1,
+        )
+        try:
+            popt, pcov = calibration_fit_plot(
+                ax, counts, bins, OPT={}, debug=user_input["debug"]
+            )
+        except (RuntimeError, ValueError, IndexError, TypeError) as e:
+            popt = []
+            rprint(f"[yellow]Run {run} ch {ch}: QDC gain fit failed ({e}).[/yellow]")
+        centers = np.sort(np.asarray(popt[0::3], dtype=float))
+        if len(centers) >= 2:
+            seps = np.diff(centers)
+            gain_qdc = np.median(seps)
+            gain_qdc_err = np.std(seps) / np.sqrt(len(seps))
+            snr_qdc = spe_snr(popt)
+            ge_qdc = gain_qdc * QDC_DIVISOR * adc2C / E_CHARGE
+            ge_qdc_err = gain_qdc_err * QDC_DIVISOR * adc2C / E_CHARGE
+            fig_gain.suptitle(
+                title + " - QDC calibration (gain {:.1f} ch/PE)".format(gain_qdc)
+            )
+            # Persist the QDC calibration next to the 04Calibration output
+            update_yaml_file(
+                f"{ana_cal_path}/run{get_run_name(run)}/ch{ch}/qdc_calibration_run{get_run_name(run)}_ch{ch}.yml",
+                {
+                    "popt": np.asarray(popt, dtype=float).tolist(),
+                    "pcov": np.asarray(pcov, dtype=float).tolist(),
+                    "gain": float(gain_qdc),
+                    "gain_err": float(gain_qdc_err),
+                    "snr": None if snr_qdc is None else float(snr_qdc),
+                    "gain_electrons": float(ge_qdc),
+                    "gain_electrons_err": float(ge_qdc_err),
+                },
+                debug=user_input["debug"],
+            )
+            if get_run_name(run) in vbias:
+                cal_points.setdefault((ch, run_group, "QDC"), []).append(
+                    (vbias[get_run_name(run)], ge_qdc, ge_qdc_err)
+                )
+        else:
+            rprint(
+                f"[yellow]Run {run} ch {ch}: not enough QDC peaks fitted to compute a gain.[/yellow]"
+            )
+            fig_gain.suptitle(title + " - QDC calibration")
+        fig_gain.supxlabel("QDC Energy (ADC ch)")
+        fig_gain.supylabel("Counts")
+        figures["QDC_Calibration"] = fig_gain
 
     # 2) Comparison with the ADC waveform analysis (charges computed by 03Integration)
     charge_keys = []
@@ -145,144 +152,145 @@ for run, ch in product(my_runs["NRun"], my_runs["NChannel"]):
             charge_keys.append(charge_key)
     for charge_key in charge_keys:
         charge = np.asarray(my_runs[run][ch][charge_key], dtype=float)
-        fig_cmp, ax = plt.subplots(1, 1, figsize=(8, 6))
-        add_grid(ax)
-        xpbot, xptop = np.percentile(energy, percentile)
-        ypbot, yptop = np.percentile(charge, percentile)
-        width = max(1, int(np.ceil((xptop - xpbot) / 300)))
-        xbins = np.arange(xpbot - 0.5, xptop + width + 0.5, width)
-        hist = ax.hist2d(
-            energy,
-            charge,
-            bins=[xbins, np.linspace(ypbot, yptop, 301)],
-            norm=matplotlib.colors.LogNorm(),
-        )
-        fig_cmp.colorbar(hist[3], ax=ax, label="Counts")
-        corr = np.corrcoef(energy, charge)[0, 1]
-        fig_cmp.supxlabel("QDC Energy (ADC ch)")
-        fig_cmp.supylabel(charge_key)
-        fig_cmp.suptitle(
-            title + " - QDC vs {} (corr {:.3f})".format(charge_key, corr), fontsize=14
-        )
-        figures[f"QDC_vs_{charge_key}"] = fig_cmp
+        if qdc_ok:
+            fig_cmp, ax = plt.subplots(1, 1, figsize=(8, 6))
+            add_grid(ax)
+            xpbot, xptop = np.percentile(energy, percentile)
+            ypbot, yptop = np.percentile(charge, percentile)
+            width = max(1, int(np.ceil((xptop - xpbot) / 300)))
+            xbins = np.arange(xpbot - 0.5, xptop + width + 0.5, width)
+            hist = ax.hist2d(
+                energy,
+                charge,
+                bins=[xbins, np.linspace(ypbot, yptop, 301)],
+                norm=matplotlib.colors.LogNorm(),
+            )
+            fig_cmp.colorbar(hist[3], ax=ax, label="Counts")
+            corr = np.corrcoef(energy, charge)[0, 1]
+            fig_cmp.supxlabel("QDC Energy (ADC ch)")
+            fig_cmp.supylabel(charge_key)
+            fig_cmp.suptitle(
+                title + " - QDC vs {} (corr {:.3f})".format(charge_key, corr), fontsize=14
+            )
+            figures[f"QDC_vs_{charge_key}"] = fig_cmp
 
-        # 3) Overlay of both spectra on the same scale: QDC Energy rescaled with an
-        # event-by-event linear fit. Iterative sigma-clipping so that off-diagonal
-        # populations (e.g. delayed light inside the QDC gate but outside the ADC
-        # integration window) do not bias the slope.
-        clip = np.ones(len(energy), dtype=bool)
-        a, b = 0.0, 0.0
-        for _ in range(5):
-            if np.count_nonzero(clip) < 2:
-                break
-            a, b = np.polyfit(energy[clip], charge[clip], 1)
-            if not np.isfinite(a):
-                break
-            res = charge - (a * energy + b)
-            clip = np.abs(res - np.median(res[clip])) < 2.5 * np.std(res[clip])
-        if not np.isfinite(a) or a <= 0:
-            rprint(
-                f"[yellow]Run {run} ch {ch}: degenerate QDC vs {charge_key} fit (a={a:.2f}). Skipping overlay figure.[/yellow]"
-            )
-            continue
-        fig_ovl, ax = plt.subplots(1, 1, figsize=(8, 6))
-        add_grid(ax)
-        ypbot, yptop = np.percentile(charge, percentile)
-        ypad = 0.2 * (yptop - ypbot)
-        # Bin both spectra on the rescaled QDC lattice (bin width = a, edges halfway
-        # between the allowed values a*n + b) so the discrete QDC values produce no
-        # moire pattern against the binning
-        n_lo = np.floor((ypbot - ypad - b) / a)
-        n_hi = np.ceil((yptop + ypad - b) / a)
-        bins = a * (np.arange(n_lo, n_hi + 2) - 0.5) + b
-        for data, label, color in [
-            (charge, charge_key + " (ADC)", colors[0]),
-            (a * energy + b, "QDC Energy x {:.1f} + {:.0f}".format(a, b), colors[5]),
-        ]:
-            counts, _ = np.histogram(data, bins=bins)
-            ax.plot(
-                bins[:-1],
-                counts,
-                drawstyle="steps",
-                label=label,
-                alpha=0.95,
-                linewidth=1.2,
-                c=color,
-            )
-        ax.semilogy()
-        ax.legend()
-        fig_ovl.supxlabel(charge_key + " (ADC x ticks)")
-        fig_ovl.supylabel("Counts")
-        fig_ovl.suptitle(title + " - QDC rescaled vs " + charge_key, fontsize=14)
-        figures[f"QDC_Overlay_{charge_key}"] = fig_ovl
+            # 3) Overlay of both spectra on the same scale: QDC Energy rescaled with an
+            # event-by-event linear fit. Iterative sigma-clipping so that off-diagonal
+            # populations (e.g. delayed light inside the QDC gate but outside the ADC
+            # integration window) do not bias the slope.
+            clip = np.ones(len(energy), dtype=bool)
+            a, b = 0.0, 0.0
+            for _ in range(5):
+                if np.count_nonzero(clip) < 2:
+                    break
+                a, b = np.polyfit(energy[clip], charge[clip], 1)
+                if not np.isfinite(a):
+                    break
+                res = charge - (a * energy + b)
+                clip = np.abs(res - np.median(res[clip])) < 2.5 * np.std(res[clip])
+            if not np.isfinite(a) or a <= 0:
+                rprint(
+                    f"[yellow]Run {run} ch {ch}: degenerate QDC vs {charge_key} fit (a={a:.2f}). Skipping overlay figure.[/yellow]"
+                )
+            else:
+                fig_ovl, ax = plt.subplots(1, 1, figsize=(8, 6))
+                add_grid(ax)
+                ypbot, yptop = np.percentile(charge, percentile)
+                ypad = 0.2 * (yptop - ypbot)
+                # Bin both spectra on the rescaled QDC lattice (bin width = a, edges
+                # halfway between the allowed values a*n + b) so the discrete QDC
+                # values produce no moire pattern against the binning
+                n_lo = np.floor((ypbot - ypad - b) / a)
+                n_hi = np.ceil((yptop + ypad - b) / a)
+                bins = a * (np.arange(n_lo, n_hi + 2) - 0.5) + b
+                for data, label, color in [
+                    (charge, charge_key + " (ADC)", colors[0]),
+                    (a * energy + b, "QDC Energy x {:.1f} + {:.0f}".format(a, b), colors[5]),
+                ]:
+                    counts, _ = np.histogram(data, bins=bins)
+                    ax.plot(
+                        bins[:-1],
+                        counts,
+                        drawstyle="steps",
+                        label=label,
+                        alpha=0.95,
+                        linewidth=1.2,
+                        c=color,
+                    )
+                ax.semilogy()
+                ax.legend()
+                fig_ovl.supxlabel(charge_key + " (ADC x ticks)")
+                fig_ovl.supylabel("Counts")
+                fig_ovl.suptitle(title + " - QDC rescaled vs " + charge_key, fontsize=14)
+                figures[f"QDC_Overlay_{charge_key}"] = fig_ovl
 
         # 4) Gain summary: ADC waveform calibration (04Calibration yml) vs the QDC
         # gain fitted above, both as the median separation between consecutive peak
         # centers. Gains are also converted to SiPM electrons (Ge) through the DAQ
         # constants and the transimpedance of the chain, with the uncertainty
-        # propagated linearly from the gain error.
-        if gain_qdc is not None:
-            yml_path = f"{ana_cal_path}/run{get_run_name(run)}/ch{ch}/calibration_run{get_run_name(run)}_ch{ch}_{charge_key}.yml"
-            if os.path.exists(yml_path):
-                with open(yml_path, encoding="latin1") as f:
-                    try:
-                        cal = yaml.safe_load(f)
-                    except yaml.constructor.ConstructorError:
-                        # Some 04Calibration ymls embed numpy objects with python tags
-                        f.seek(0)
-                        cal = yaml.unsafe_load(f)
-                adc_centers = np.sort(np.asarray(cal["popt"][0::3], dtype=float))
-                if len(adc_centers) < 2:
-                    rprint(
-                        f"[yellow]Run {run} ch {ch}: 04Calibration fit for {charge_key} has <2 gaussians. Re-run 04Calibration.[/yellow]"
-                    )
-                    continue
-                adc_seps = np.diff(adc_centers)
-                gain_adc = np.median(adc_seps)
-                gain_adc_err = np.std(adc_seps) / np.sqrt(len(adc_seps))
-                snr_adc = spe_snr(cal["popt"])
-                ge_adc = gain_adc * adc2C / E_CHARGE
-                ge_adc_err = gain_adc_err * adc2C / E_CHARGE
-                fmt_snr = lambda s: "-" if s is None else "{:.2f}".format(s)
-                gain_table = Table(title=f"Gain - run {run} ch {ch} ({charge_key})")
-                gain_table.add_column("gain QDC (ch/PE)", justify="center")
-                gain_table.add_column("gain ADC (ADC x ticks/PE)", justify="center")
-                gain_table.add_column("Ge QDC (e-)", justify="center")
-                gain_table.add_column("Ge ADC (e-)", justify="center")
-                gain_table.add_row(
-                    "{:.2f} +/- {:.2f}".format(gain_qdc, gain_qdc_err),
-                    "{:.1f} +/- {:.1f}".format(gain_adc, gain_adc_err),
-                    "{:.3e} +/- {:.1e}".format(ge_qdc, ge_qdc_err),
-                    "{:.3e} +/- {:.1e}".format(ge_adc, ge_adc_err),
-                )
-                rprint(gain_table)
-                snr_table = Table(title=f"SPE SNR - run {run} ch {ch} ({charge_key})")
-                snr_table.add_column("SNR QDC", justify="center")
-                snr_table.add_column("SNR ADC", justify="center")
-                snr_table.add_row(fmt_snr(snr_qdc), fmt_snr(snr_adc))
-                rprint(snr_table)
-                # Persist the comparison next to the QDC calibration results
-                update_yaml_file(
-                    f"{ana_cal_path}/run{get_run_name(run)}/ch{ch}/qdc_calibration_run{get_run_name(run)}_ch{ch}.yml",
-                    {
-                        charge_key: {
-                            "gain_adc": float(gain_adc),
-                            "gain_adc_err": float(gain_adc_err),
-                            "snr_adc": None if snr_adc is None else float(snr_adc),
-                            "gain_adc_electrons": float(ge_adc),
-                            "gain_adc_electrons_err": float(ge_adc_err),
-                        }
-                    },
-                    debug=user_input["debug"],
-                )
-                if charge_key == charge_keys[0] and get_run_name(run) in vbias:
-                    cal_points.setdefault((ch, "ADC"), []).append(
-                        (vbias[get_run_name(run)], ge_adc, ge_adc_err)
-                    )
-            else:
+        # propagated linearly from the gain error. Collected even when the QDC did
+        # not measure (dead channel), so the ADC calibration curve keeps its points.
+        yml_path = f"{ana_cal_path}/run{get_run_name(run)}/ch{ch}/calibration_run{get_run_name(run)}_ch{ch}_{charge_key}.yml"
+        if os.path.exists(yml_path):
+            with open(yml_path, encoding="latin1") as f:
+                try:
+                    cal = yaml.safe_load(f)
+                except yaml.constructor.ConstructorError:
+                    # Some 04Calibration ymls embed numpy objects with python tags
+                    f.seek(0)
+                    cal = yaml.unsafe_load(f)
+            adc_centers = np.sort(np.asarray(cal["popt"][0::3], dtype=float))
+            if len(adc_centers) < 2:
                 rprint(
-                    f"[yellow]Run {run} ch {ch}: no calibration yml for {charge_key} (run 04Calibration). QDC gain = {gain_qdc:.2f} ch/PE.[/yellow]"
+                    f"[yellow]Run {run} ch {ch}: 04Calibration fit for {charge_key} has <2 gaussians. Re-run 04Calibration.[/yellow]"
                 )
+                continue
+            adc_seps = np.diff(adc_centers)
+            gain_adc = np.median(adc_seps)
+            gain_adc_err = np.std(adc_seps) / np.sqrt(len(adc_seps))
+            snr_adc = spe_snr(cal["popt"])
+            ge_adc = gain_adc * adc2C / E_CHARGE
+            ge_adc_err = gain_adc_err * adc2C / E_CHARGE
+            fmt_snr = lambda s: "-" if s is None else "{:.2f}".format(s)
+            gain_table = Table(title=f"Gain - run {run} ch {ch} ({charge_key})")
+            gain_table.add_column("gain QDC (ch/PE)", justify="center")
+            gain_table.add_column("gain ADC (ADC x ticks/PE)", justify="center")
+            gain_table.add_column("Ge QDC (e-)", justify="center")
+            gain_table.add_column("Ge ADC (e-)", justify="center")
+            gain_table.add_row(
+                "-" if gain_qdc is None else "{:.2f} +/- {:.2f}".format(gain_qdc, gain_qdc_err),
+                "{:.1f} +/- {:.1f}".format(gain_adc, gain_adc_err),
+                "-" if ge_qdc is None else "{:.3e} +/- {:.1e}".format(ge_qdc, ge_qdc_err),
+                "{:.3e} +/- {:.1e}".format(ge_adc, ge_adc_err),
+            )
+            rprint(gain_table)
+            snr_table = Table(title=f"SPE SNR - run {run} ch {ch} ({charge_key})")
+            snr_table.add_column("SNR QDC", justify="center")
+            snr_table.add_column("SNR ADC", justify="center")
+            snr_table.add_row(fmt_snr(snr_qdc), fmt_snr(snr_adc))
+            rprint(snr_table)
+            # Persist the comparison next to the QDC calibration results
+            update_yaml_file(
+                f"{ana_cal_path}/run{get_run_name(run)}/ch{ch}/qdc_calibration_run{get_run_name(run)}_ch{ch}.yml",
+                {
+                    charge_key: {
+                        "gain_adc": float(gain_adc),
+                        "gain_adc_err": float(gain_adc_err),
+                        "snr_adc": None if snr_adc is None else float(snr_adc),
+                        "gain_adc_electrons": float(ge_adc),
+                        "gain_adc_electrons_err": float(ge_adc_err),
+                    }
+                },
+                debug=user_input["debug"],
+            )
+            if charge_key == charge_keys[0] and get_run_name(run) in vbias:
+                cal_points.setdefault((ch, run_group, "ADC"), []).append(
+                    (vbias[get_run_name(run)], ge_adc, ge_adc_err)
+                )
+        else:
+            rprint(
+                f"[yellow]Run {run} ch {ch}: no calibration yml for {charge_key} (run 04Calibration).[/yellow]"
+            )
     if not charge_keys:
         rprint(
             f"[yellow]Run {run} ch {ch}: no {user_input['variables']} branches found. Run 03Integration to compare the ADC charges with the QDC output.[/yellow]"
@@ -304,23 +312,27 @@ for run, ch in product(my_runs["NRun"], my_runs["NChannel"]):
         sys.stdin.readline()
     plt.close("all")
 
-# 5) Calibration curve: absolute gain Ge vs bias voltage, one figure per channel
-# with the QDC and ADC series. A weighted linear fit Ge = m*(V - V_bd) gives the
-# breakdown voltage as the x-intercept, with its uncertainty propagated from the
-# fit covariance.
+# 5) Calibration curves: absolute gain Ge vs bias voltage, one figure per light
+# source (CALIB_SOURCE) and channel with the QDC and ADC series. A weighted
+# linear fit Ge = m*(V - V_bd) gives the breakdown voltage as the x-intercept,
+# with its uncertainty propagated from the fit covariance.
 from scipy.optimize import curve_fit
 
-for ch in my_runs["NChannel"]:
+groups = sorted({key[1] for key in cal_points})
+for ch, grp in product(my_runs["NChannel"], groups):
     series = {
-        src: cal_points[(ch, src)]
+        src: cal_points[(ch, grp, src)]
         for src in ("ADC", "QDC")
-        if (ch, src) in cal_points and len(cal_points[(ch, src)]) >= 3
+        if (ch, grp, src) in cal_points and len(cal_points[(ch, grp, src)]) >= 3
     }
     if not series:
+        rprint(
+            f"[yellow]ch {ch} {grp}: not enough calibrated runs for a gain vs V fit.[/yellow]"
+        )
         continue
     fig_vbd, ax = plt.subplots(1, 1, figsize=(8, 6))
     add_grid(ax)
-    fit_table = Table(title=f"Gain vs V_XA - ch {ch}")
+    fit_table = Table(title=f"Gain vs V_XA - {grp} - ch {ch}")
     for col in ["source", "slope (e-/V)", "V_bd (V)"]:
         fit_table.add_column(col, justify="center")
     yml_out = {}
@@ -387,14 +399,16 @@ for ch in my_runs["NChannel"]:
     ax.legend()
     fig_vbd.supxlabel(r"$V_{XA}$ (V)")
     fig_vbd.supylabel("Absolute gain (electrons)")
-    fig_vbd.suptitle(f"Gain vs bias voltage - Ch {ch}")
+    fig_vbd.suptitle(f"Gain vs bias voltage - {grp} - Ch {ch}")
     update_yaml_file(
-        f"{ana_cal_path}/gain_vs_vbias_ch{ch}.yml", yml_out, debug=user_input["debug"]
+        f"{ana_cal_path}/gain_vs_vbias_{grp}_ch{ch}.yml",
+        yml_out,
+        debug=user_input["debug"],
     )
     if user_input["save"]:
         os.makedirs(f"{out_path}/calibration/ch{ch}", mode=0o770, exist_ok=True)
         fig_vbd.savefig(
-            f"{out_path}/calibration/ch{ch}/gain_vs_vbias_ch{ch}.png", dpi=300
+            f"{out_path}/calibration/ch{ch}/gain_vs_vbias_{grp}_ch{ch}.png", dpi=300
         )
 
 if cal_points and plt.get_backend().lower() != "agg":

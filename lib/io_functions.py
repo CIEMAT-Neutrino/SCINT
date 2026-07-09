@@ -137,6 +137,7 @@ def read_input_file(
                 "REF",
                 "ANA_KEY",
                 "PED_KEY",
+                "CALIB_SOURCE",
             ]
         if BOOLEAN == []:
             BOOLEAN = []
