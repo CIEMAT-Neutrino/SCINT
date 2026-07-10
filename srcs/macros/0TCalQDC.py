@@ -75,6 +75,25 @@ for run, ch in product(my_runs["NRun"], my_runs["NChannel"]):
         rprint(
             f"[yellow]Run {run} ch {ch}: QDC Energy is ~all zeros or overflow. Skipping QDC calibration (the ADC gain is still collected).[/yellow]"
         )
+        # Still save the raw spectrum (a spike at E=0) so the dead channel is
+        # documented with the same figure name as a proper calibration
+        if data.size:
+            fig_gain, ax = plt.subplots(1, 1, figsize=(8, 6))
+            add_grid(ax)
+            vmax = max(1.0, float(np.max(data)))
+            ax.hist(
+                data,
+                bins=100,
+                range=(-0.5, vmax + 0.5),
+                histtype="step",
+                lw=2,
+                color=colors[0],
+            )
+            ax.semilogy()
+            fig_gain.suptitle(title + " - QDC calibration (channel not measuring)")
+            fig_gain.supxlabel("QDC Energy (ADC ch)")
+            fig_gain.supylabel("Counts")
+            figures["QDC_Calibration"] = fig_gain
     else:
         ypbot, yptop = np.percentile(data, percentile)
         ypad = 0.2 * (yptop - ypbot)
@@ -107,6 +126,12 @@ for run, ch in product(my_runs["NRun"], my_runs["NChannel"]):
         centers = np.sort(np.asarray(popt[0::3], dtype=float))
         if len(centers) >= 2:
             seps = np.diff(centers)
+            # Discard separations from duplicated/spurious gaussians (e.g. a broad
+            # background fitted on top of a real peak) before taking the error:
+            # keep only those compatible with the median within +-50%
+            good = (seps > 0.5 * np.median(seps)) & (seps < 1.5 * np.median(seps))
+            if good.any():
+                seps = seps[good]
             gain_qdc = np.median(seps)
             gain_qdc_err = np.std(seps) / np.sqrt(len(seps))
             snr_qdc = spe_snr(popt)
@@ -246,6 +271,11 @@ for run, ch in product(my_runs["NRun"], my_runs["NChannel"]):
                 )
                 continue
             adc_seps = np.diff(adc_centers)
+            good = (adc_seps > 0.5 * np.median(adc_seps)) & (
+                adc_seps < 1.5 * np.median(adc_seps)
+            )
+            if good.any():
+                adc_seps = adc_seps[good]
             gain_adc = np.median(adc_seps)
             gain_adc_err = np.std(adc_seps) / np.sqrt(len(adc_seps))
             snr_adc = spe_snr(cal["popt"])
