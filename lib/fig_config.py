@@ -1,36 +1,23 @@
 tex_installed = False
 
-import sys
+import shutil
 import plotly.graph_objects as go
 
 import matplotlib
 matplotlib.use('Qt5Agg')
 from matplotlib import pyplot as plt
 
-if not sys.platform.startswith("win"):
-    import subprocess
-
-    try:
-        # print("WORKING ON WINDOWS")
-        bashCommand = "yum info texlive-latex-base"
-        process = subprocess.Popen(
-            bashCommand.split(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT
-        )
-    except FileNotFoundError:
-        # print("WORKING ON UBUNTU")
-        bashCommand = "apt list --installed | grep texlive-latex-base"
-        process = subprocess.Popen(
-            bashCommand.split(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT
-        )
-    output, error = process.communicate()
-    if "Error" in str(output):
-        print(
-            "You don't have latex installed. Changing default configuration to tex=False"
-        )
-        tex_installed = False
-    else:
-        print("You have latex installed!. Applying default configuration (tex=True)")
-        tex_installed = True
+# Check for the tools matplotlib needs to render text with LaTeX (usetex).
+# Do NOT query the system package manager (yum/apt): it can block for minutes
+# waiting for locks or repository metadata and hang every import of the lib.
+if all(shutil.which(tool) for tool in ("latex", "dvipng", "gs")):
+    print("You have latex installed!. Applying default configuration (tex=True)")
+    tex_installed = True
+else:
+    print(
+        "You don't have latex installed. Changing default configuration to tex=False"
+    )
+    tex_installed = False
 
 from matplotlib import pyplot as plt
 from matplotlib.ticker import MultipleLocator
