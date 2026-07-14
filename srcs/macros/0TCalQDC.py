@@ -349,6 +349,7 @@ for run, ch in product(my_runs["NRun"], my_runs["NChannel"]):
 from scipy.optimize import curve_fit
 
 groups = sorted({key[1] for key in cal_points})
+fit_results = {}  # {(ch, source, "QDC"/"ADC"): (m, b, v_bd, v_bd_err)}
 for ch, grp in product(my_runs["NChannel"], groups):
     series = {
         src: cal_points[(ch, grp, src)]
@@ -398,6 +399,7 @@ for ch, grp in product(my_runs["NChannel"], groups):
                 0.0,
             )
         )
+        fit_results[(ch, grp, src)] = (m, b, v_bd, v_bd_err)
         ax.errorbar(
             v, ge, yerr=err, fmt="o", ms=5, capsize=3, color=color, label=f"Ge {src}"
         )
@@ -439,6 +441,48 @@ for ch, grp in product(my_runs["NChannel"], groups):
         os.makedirs(f"{out_path}/calibration/ch{ch}", mode=0o770, exist_ok=True)
         fig_vbd.savefig(
             f"{out_path}/calibration/ch{ch}/gain_vs_vbias_{grp}_ch{ch}.png", dpi=300
+        )
+
+# 6) Combined calibration per channel: every light source overlaid in one figure
+# with the ADC and QDC series in separate panels, to compare the fits at a glance.
+src_colors = {grp: colors[(2 * i) % len(colors)] for i, grp in enumerate(groups)}
+for ch in my_runs["NChannel"]:
+    if not any(key[0] == ch for key in fit_results):
+        continue
+    fig_all, axes = plt.subplots(1, 2, figsize=(12, 6), sharey=True)
+    for ax_, src in zip(axes, ("ADC", "QDC")):
+        add_grid(ax_)
+        for grp in groups:
+            if (ch, grp, src) not in fit_results:
+                continue
+            m, b, v_bd, v_bd_err = fit_results[(ch, grp, src)]
+            pts = sorted(cal_points[(ch, grp, src)])
+            v = np.asarray([p[0] for p in pts], dtype=float)
+            ge = np.asarray([p[1] for p in pts], dtype=float)
+            err = np.asarray([p[2] for p in pts], dtype=float)
+            color = src_colors[grp]
+            ax_.errorbar(v, ge, yerr=err, fmt="o", ms=5, capsize=3, color=color)
+            vv = np.linspace(v_bd - 0.2, v.max() + 0.2, 100)
+            ax_.plot(
+                vv,
+                m * vv + b,
+                "--",
+                lw=1.2,
+                color=color,
+                label=r"{}: $V_{{bd}}$ = {:.2f} $\pm$ {:.2f} V".format(
+                    grp, v_bd, v_bd_err
+                ),
+            )
+        ax_.axhline(0, c="k", lw=0.8, alpha=0.5)
+        ax_.set_title(src)
+        ax_.legend()
+    fig_all.supxlabel(r"$V_{XA}$ (V)")
+    fig_all.supylabel("Absolute gain (electrons)")
+    fig_all.suptitle(f"Gain vs bias voltage - all sources - Ch {ch}")
+    if user_input["save"]:
+        os.makedirs(f"{out_path}/calibration/ch{ch}", mode=0o770, exist_ok=True)
+        fig_all.savefig(
+            f"{out_path}/calibration/ch{ch}/gain_vs_vbias_ALL_ch{ch}.png", dpi=300
         )
 
 if cal_points and plt.get_backend().lower() != "agg":
