@@ -113,7 +113,7 @@ def read_input_file(
         if NUMBERS == []:
             NUMBERS = ["BITS", "CHAN_POLAR", "CHAN_AMPLI","CHAN_PED_LIM", "SIPM_PULSE", "WINDOW_SIPM_PULSE", "CELL_PULSE", "WINDOW_CELL_PULSE"]
         if DOUBLES == []:
-            DOUBLES = ["SAMPLING", "DYNAMIC_RANGE", "I_RANGE", "F_RANGE", "CALIB_VBIAS"]
+            DOUBLES = ["SAMPLING", "DYNAMIC_RANGE", "I_RANGE", "F_RANGE", "CALIB_VBIAS", "CALIB_VBD"]
         if STRINGS == []:
             STRINGS = [
                 "MUONS_RUNS",
@@ -138,6 +138,7 @@ def read_input_file(
                 "ANA_KEY",
                 "PED_KEY",
                 "CALIB_SOURCE",
+                "CALIB_EXCLUDE",
             ]
         if BOOLEAN == []:
             BOOLEAN = []

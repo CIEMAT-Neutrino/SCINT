@@ -45,6 +45,14 @@ if check_key(info, "CALIB_VBIAS"):
 vsource = {}
 if check_key(info, "CALIB_SOURCE"):
     vsource = dict(zip(info["CALIB_RUNS"], info["CALIB_SOURCE"]))
+# Reference breakdown voltage (CALIB_VBD): calibration figures switch their x
+# axis from V_XA to the overvoltage OV = V_XA - CALIB_VBD when it is provided
+vbd_ref = info["CALIB_VBD"][0] if check_key(info, "CALIB_VBD") else None
+# Deviant or degenerate points excluded from the gain vs V fits, given in the
+# input as CALIB_EXCLUDE: run:channel:QDC/ADC
+excluded = set()
+if check_key(info, "CALIB_EXCLUDE"):
+    excluded = {tuple(entry.split(":")) for entry in info["CALIB_EXCLUDE"]}
 cal_points = {}  # {(ch, source, "QDC"/"ADC"): [(vbias, Ge, Ge_err), ...]}
 
 for run, ch in product(my_runs["NRun"], my_runs["NChannel"]):
@@ -154,7 +162,10 @@ for run, ch in product(my_runs["NRun"], my_runs["NChannel"]):
                 },
                 debug=user_input["debug"],
             )
-            if get_run_name(run) in vbias:
+            if (
+                get_run_name(run) in vbias
+                and (get_run_name(run), str(ch), "QDC") not in excluded
+            ):
                 cal_points.setdefault((ch, run_group, "QDC"), []).append(
                     (vbias[get_run_name(run)], ge_qdc, ge_qdc_err)
                 )
@@ -313,7 +324,11 @@ for run, ch in product(my_runs["NRun"], my_runs["NChannel"]):
                 },
                 debug=user_input["debug"],
             )
-            if charge_key == charge_keys[0] and get_run_name(run) in vbias:
+            if (
+                charge_key == charge_keys[0]
+                and get_run_name(run) in vbias
+                and (get_run_name(run), str(ch), "ADC") not in excluded
+            ):
                 cal_points.setdefault((ch, run_group, "ADC"), []).append(
                     (vbias[get_run_name(run)], ge_adc, ge_adc_err)
                 )
@@ -349,15 +364,18 @@ for run, ch in product(my_runs["NRun"], my_runs["NChannel"]):
 from scipy.optimize import curve_fit
 
 groups = sorted({key[1] for key in cal_points})
+# x axis of the calibration figures: overvoltage when CALIB_VBD is given
+x_of = (lambda v: v - vbd_ref) if vbd_ref is not None else (lambda v: v)
+x_label = r"OV = $V_{XA} - V_{bd}$ (V)" if vbd_ref is not None else r"$V_{XA}$ (V)"
 for ch, grp in product(my_runs["NChannel"], groups):
     series = {
         src: cal_points[(ch, grp, src)]
         for src in ("ADC", "QDC")
-        if (ch, grp, src) in cal_points and len(cal_points[(ch, grp, src)]) >= 3
+        if (ch, grp, src) in cal_points
     }
     if not series:
         rprint(
-            f"[yellow]ch {ch} {grp}: not enough calibrated runs for a gain vs V fit.[/yellow]"
+            f"[yellow]ch {ch} {grp}: no calibrated runs for a gain vs V figure.[/yellow]"
         )
         continue
     fig_vbd, ax = plt.subplots(1, 1, figsize=(8, 6))
@@ -373,6 +391,19 @@ for ch, grp in product(my_runs["NChannel"], groups):
         v = np.asarray([p[0] for p in pts], dtype=float)
         ge = np.asarray([p[1] for p in pts], dtype=float)
         err = np.asarray([p[2] for p in pts], dtype=float)
+        yml_out[src] = {
+            "points_v_ge_err": [[float(a_) for a_ in p] for p in pts],
+        }
+        if len(pts) < 3:
+            # Not enough points for a meaningful weighted fit: show them anyway
+            ax.errorbar(
+                x_of(v), ge, yerr=err, fmt="o", ms=5, capsize=3, color=color,
+                label=f"Ge {src} (no fit)",
+            )
+            rprint(
+                f"[yellow]ch {ch} {grp} {src}: only {len(pts)} points, no gain vs V fit.[/yellow]"
+            )
+            continue
         # Fits with only 2 resolved peaks give a null gain error: fall back to the
         # median error of the series so the weighted fit stays finite
         good = np.isfinite(err) & (err > 0)
@@ -399,11 +430,12 @@ for ch, grp in product(my_runs["NChannel"], groups):
             )
         )
         ax.errorbar(
-            v, ge, yerr=err, fmt="o", ms=5, capsize=3, color=color, label=f"Ge {src}"
+            x_of(v), ge, yerr=err, fmt="o", ms=5, capsize=3, color=color,
+            label=f"Ge {src}",
         )
         vv = np.linspace(min(v_bd, v.min()) - 0.2, v.max() + 0.2, 100)
         ax.plot(
-            vv,
+            x_of(vv),
             m * vv + b,
             "--",
             lw=1.2,
@@ -415,19 +447,18 @@ for ch, grp in product(my_runs["NChannel"], groups):
             "{:.2e} +/- {:.1e}".format(m, m_err),
             "{:.2f} +/- {:.2f}".format(v_bd, v_bd_err),
         )
-        yml_out[src] = {
+        yml_out[src].update({
             "slope": float(m),
             "slope_err": float(m_err),
             "intercept": float(b),
             "intercept_err": float(b_err),
             "v_bd": float(v_bd),
             "v_bd_err": float(v_bd_err),
-            "points_v_ge_err": [[float(a_) for a_ in p] for p in pts],
-        }
+        })
     rprint(fit_table)
     ax.axhline(0, c="k", lw=0.8, alpha=0.5)
     ax.legend()
-    fig_vbd.supxlabel(r"$V_{XA}$ (V)")
+    fig_vbd.supxlabel(x_label)
     fig_vbd.supylabel("Absolute gain (electrons)")
     fig_vbd.suptitle(f"Gain vs bias voltage - {grp} - Ch {ch}")
     update_yaml_file(
@@ -472,10 +503,17 @@ for ch in my_runs["NChannel"]:
         color = src_colors[grp]
         style = "-" if src == "QDC" else "--"
         marker = "o" if src == "QDC" else "s"
-        ax.errorbar(v, ge, yerr=err, fmt=marker, ms=5, capsize=3, color=color)
+        if "slope" not in res:
+            # Series without enough points for a fit: points only
+            ax.errorbar(
+                x_of(v), ge, yerr=err, fmt=marker, ms=5, capsize=3, color=color,
+                label=f"{grp} {src} (no fit)",
+            )
+            continue
+        ax.errorbar(x_of(v), ge, yerr=err, fmt=marker, ms=5, capsize=3, color=color)
         vv = np.linspace(res["v_bd"] - 0.2, v.max() + 0.2, 100)
         ax.plot(
-            vv,
+            x_of(vv),
             res["slope"] * vv + res["intercept"],
             style,
             lw=1.2,
@@ -486,7 +524,7 @@ for ch in my_runs["NChannel"]:
         )
     ax.axhline(0, c="k", lw=0.8, alpha=0.5)
     ax.legend(fontsize=9)
-    fig_all.supxlabel(r"$V_{XA}$ (V)")
+    fig_all.supxlabel(x_label)
     fig_all.supylabel("Absolute gain (electrons)")
     fig_all.suptitle(f"Gain vs bias voltage - all sources - Ch {ch}")
     if user_input["save"]:
