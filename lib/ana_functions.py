@@ -818,7 +818,7 @@ def integrate_wvfs(my_runs, info, key, label, cut_label="", debug=False):
     # If I_RANGE != -1 it integrates from the indicated time to the F_RANGE value, e.g. I_RANGE = 2.1e-6 F_RANGE = 4.3e-6 it integrates in that range.
     # I_RANGE must have same length than F_RANGE!
 
-    integration_dict = {"ChargeAveRange": {}, "ChargePedRange": {}, "ChargeRange": {}}
+    integration_dict = {"ChargeAveRange": {}, "ChargePedRange": {}, "ChargeRange": {}, "ChargeFixedRange": {}}
     conversion_factor = (
         info["DYNAMIC_RANGE"][0] / info["BITS"][0]
     )  # Amplification factor of the system
@@ -927,6 +927,58 @@ def integrate_wvfs(my_runs, info, key, label, cut_label="", debug=False):
                 integration_dict[typ][charge_name] = [int(i_idx), int(f_idx)]
                 integration_dict[typ][f"Mean{charge_name}"] = [int(np.mean(peak_time))-i_idx, int(np.mean(peak_time))+f_idx]
 
+        if typ == "ChargeFixedRange":
+            # Same fixed-width window as ChargeRange, but anchored once per
+            # run/channel instead of to each event's own PeakTime. The
+            # per-event peak search is dominated by noise for low-SNR events
+            # (jitter of tens of samples), which smears the integrated charge
+            # far more than plain sample noise would; since the pulse arrival
+            # time is set by the (externally triggered) laser and does not
+            # actually move event to event, aligning every event to the same
+            # reference removes that smearing.
+            #
+            # The anchor is the AveWvf's rise zero-crossing (find_baseline_cuts,
+            # same detector ChargeAveRange uses), not the peak: the pulse
+            # starts rising ~230-260ns before its peak (measured), so a
+            # peak-relative offset of I_RANGE=100ns was cutting off the first
+            # ~150ns of the rising edge. I_RANGE is still added as a small
+            # extra margin before that crossing (mirrors the QDC's GATEPRE).
+            rise_idx, decay_idx = find_baseline_cuts(ave[0])
+            if decay_idx - rise_idx <= 0:
+                rprint(
+                    "[yellow]WARNING: Invalid ChargeFixedRange anchor for RUN %s CH %s, REF %s -- falling back to AveWvf peak[/yellow]"
+                    % (run, ch, label + ref)
+                )
+                rise_idx = int(np.argmax(ave[0]))
+            for k in range(len(f_range)):
+                i_idx = int(np.round(i_range[k] * 1e-6 / my_runs[run][ch]["Sampling"]))
+                f_idx = int(np.round(f_range[k] * 1e-6 / my_runs[run][ch]["Sampling"]))
+                shift = rise_idx - i_idx
+                this_aux_ADC = shift_ADCs(
+                    aux_ADC,
+                    -np.full(aux_ADC.shape[0], shift),
+                    debug=debug,
+                )
+                charge_name = label + typ + str(k) + cut_label
+                my_runs[run][ch][charge_name] = np.sum(this_aux_ADC[:, :f_idx], axis=1)
+                rprint(
+                    "[green]--> Computed %s (according to type **%s** from %.2E to %.2E, anchored at AveWvf rise sample %d)!!![/green]"
+                    % (
+                        charge_name,
+                        typ,
+                        i_idx * my_runs[run][ch]["Sampling"],
+                        f_idx * my_runs[run][ch]["Sampling"],
+                        rise_idx,
+                    )
+                )
+                # Store the absolute sample bounds actually summed (shift +
+                # [0:f_idx] in the shifted frame == [pulse_peak-i_idx,
+                # pulse_peak-i_idx+f_idx] in the original waveform), not the
+                # raw i_idx/f_idx offsets -- those are relative to the shift,
+                # not to the start of the record, and would otherwise be
+                # plotted at the wrong absolute time (e.g. by 0WVisWvf.py).
+                integration_dict[typ][charge_name] = [int(shift), int(shift + f_idx)]
+
     # rprintintegration_dict)
     out_path = info["NPY_PATH"][0]
     out_path = os.path.expandvars(out_path)
@@ -963,12 +1015,12 @@ def compute_peak_RMS(my_runs, info, key, label, debug=False):
                 "[yellow]WARNING: Invalid integration range for RUN %s CH %s, REF %s[/yellow]"
                 % (run, ch, label + "AveWvf")
             )
-            idx, f_idx = find_amp_decrease(ref, 1e-3)
+            i_idx, f_idx = find_amp_decrease(ref, 1e-3)
             if debug:
                 rprint(
                     "[magenta]Using amp decrease instead: [%.2E, %.2E] \u03BCs[/magenta]"
                     % (
-                        idx * my_runs[run][ch]["Sampling"],
+                        i_idx * my_runs[run][ch]["Sampling"],
                         f_idx * my_runs[run][ch]["Sampling"],
                     )
                 )
@@ -976,7 +1028,7 @@ def compute_peak_RMS(my_runs, info, key, label, debug=False):
                 rprint(
                     "[red]ERROR: Invalid integration range for RUN %s CH %s, REF %s[/red]"
                     % (run, ch, label + "AveWvf"))
-                idx, f_idx = (
+                i_idx, f_idx = (
                     my_runs[run][ch][label + "PedLim"],
                     my_runs[run][ch][label + "PedLim"] + 1000,
                 )
@@ -984,7 +1036,7 @@ def compute_peak_RMS(my_runs, info, key, label, debug=False):
                     rprint(
                         "[magenta]Using pedlim instead: [%.2E, %.2E] \u03BCs[/magenta]"
                         % (
-                            idx * my_runs[run][ch]["Sampling"],
+                            i_idx * my_runs[run][ch]["Sampling"],
                             f_idx * my_runs[run][ch]["Sampling"],
                         )
                     )
@@ -997,6 +1049,13 @@ def compute_peak_RMS(my_runs, info, key, label, debug=False):
         shift_idx[shift_idx < 0] = 0
         aux_ADC = shift_ADCs(my_runs[run][ch][key], -shift_idx, debug=debug)
         aux_ADC = np.asarray(aux_ADC)
+        # shift_ADCs can trim samples off the shifted buffer (e.g. very large
+        # shifts on saturated/degenerate events), and the PedLim+1000 fallback
+        # above assumes a record length that no longer holds for shorter
+        # RECLEN acquisitions; clamp against both aux_ADC and ref so the
+        # slices below never exceed what is actually available.
+        pulse_width = min(pulse_width, aux_ADC.shape[1], len(ref) - i_idx)
+        f_idx = i_idx + pulse_width
         my_runs[run][ch][label + "RMS"] = np.sqrt(
             np.mean(
                 np.power(

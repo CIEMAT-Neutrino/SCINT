@@ -126,7 +126,7 @@ for run, ch in product(my_runs["NRun"], my_runs["NChannel"]):
         )
         try:
             popt, pcov = calibration_fit_plot(
-                ax, counts, bins, OPT={}, debug=user_input["debug"]
+                ax, counts, bins, OPT={"SHOW_THRESHOLD": False}, debug=user_input["debug"]
             )
         except (RuntimeError, ValueError, IndexError, TypeError) as e:
             popt = []

@@ -865,13 +865,30 @@ def plot_compare_wvf(
         with open(range_file, 'r', encoding='latin1') as stream:
             charge_dict = yaml.safe_load(stream)
         
-        rprint(f"[green]Plotting integration time window for run {run} ch {ch} loaded from {range_file}[/green]")
-        int_range = charge_dict["ChargeAveRange"]["AnaChargeAveRange"]
-        int_start_range = sampling*int_range[0]
-        int_end_range = sampling*int_range[1]
-        
-        axs.axvline(x=int_start_range, color=colors[int(ch)*int(run)%len(colors)], linestyle='--', lw=1, label=f'Int window ch{ch} = [{int_start_range:.2f} - {int_end_range:.2f}] $\mu$s')
-        axs.axvline(x=int_end_range, color=colors[int(ch)*int(run)%len(colors)], linestyle='--', lw=1)
+        # Pick whichever charge TYPE was actually computed for this run (not
+        # necessarily ChargeAveRange -- ChargeRange/ChargePedRange/
+        # ChargeFixedRange are all valid alternatives) instead of assuming one.
+        # Entries named "Mean<name>" (e.g. ChargeRange's per-event-averaged
+        # bounds) hold absolute sample positions and are preferred over a
+        # plain "<name>" entry, which for some types is relative to the
+        # per-event shift rather than to the start of the record.
+        int_range = None
+        for typ_dict in charge_dict.values():
+            if not typ_dict:
+                continue
+            mean_keys = [k for k in typ_dict if k.startswith("Mean")]
+            int_range = typ_dict[mean_keys[0]] if mean_keys else next(iter(typ_dict.values()))
+            break
+
+        if int_range is None:
+            rprint(f"[yellow]No integration ranges found in {range_file}, skipping window overlay[/yellow]")
+        else:
+            rprint(f"[green]Plotting integration time window for run {run} ch {ch} loaded from {range_file}[/green]")
+            int_start_range = sampling*int_range[0]
+            int_end_range = sampling*int_range[1]
+
+            axs.axvline(x=int_start_range, color=colors[int(ch)*int(run)%len(colors)], linestyle='--', lw=1, label=f'Int window ch{ch} = [{int_start_range:.2f} - {int_end_range:.2f}] $\mu$s')
+            axs.axvline(x=int_end_range, color=colors[int(ch)*int(run)%len(colors)], linestyle='--', lw=1)
 
     # Adding the PeakAmp time window on the plot 
     run_str = f"{int(run):02d}"
@@ -1093,8 +1110,6 @@ def vis_var_hist(
                     thresh = OPT["THRESHOLD"]
                     wdth = OPT["WIDTH"]
                     prom = OPT["PROMINENCE"]
-                    counts = counts[0]
-                    bins = bins[0]
                     x = np.linspace(bins[1], bins[-2], binning)
                     y_intrp = scipy.interpolate.interp1d(bins[:-1], counts)
                     y = y_intrp(x)

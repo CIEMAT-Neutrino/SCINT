@@ -299,7 +299,8 @@ def calibration_fit_plot(ax_cal, counts, bins, OPT, debug=False):
     
     ax_cal.plot(x[peak_idx], y[peak_idx], "r.", ms=9, label="Peaks", zorder=4)
     ax_cal.plot(x[valley_idx], y[valley_idx], "b.", ms=9, label="Valleys", zorder=5)
-    ax_cal.axhline(np.max(y) * new_params["THRESHOLD"], ls="--")
+    if check_key(OPT, "SHOW_THRESHOLD") == False or OPT["SHOW_THRESHOLD"] == True:
+        ax_cal.axhline(np.max(y) * new_params["THRESHOLD"], ls="--")
 
     if len(peak_idx) > 5:
         peak_idx = peak_idx[:6]
