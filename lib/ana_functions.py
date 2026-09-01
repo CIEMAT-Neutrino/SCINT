@@ -754,14 +754,24 @@ def find_baseline_cuts(raw, debug=False):
     max = np.argmax(raw)
     i_idx = 0
     f_idx = 0
-    for j in range(len(raw[max:])):  # Before the peak
+    for j in range(len(raw[max:])):  # Walk right from the peak (decay side)
         if raw[max + j] < 0:
             f_idx = max + j
-            break  # Looks for the change of sign
-    for j in range(len(raw[:max])):  # After the peak
+            break  # First sample that dips back below baseline
+    for j in range(len(raw[:max])):  # Walk left from the peak (rise side)
         if raw[max - j] < 0:
             i_idx = max - j + 1
-            break  # Looks for the change of sign
+            break  # First sample of the rising edge above baseline
+
+    # If a side has no sign change the loop leaves its index at the init value
+    # 0, which is indistinguishable from "the crossing is at sample 0". Callers
+    # decide the range is valid by testing ``f_idx - i_idx``, so a not-found
+    # f_idx = 0 makes a perfectly good i_idx look invalid. Map "not found" on
+    # the decay side to the record edge: a wide pulse whose AC-coupling
+    # undershoot falls outside the acquired record (typical of the brighter LED
+    # runs) simply has no decay crossing, and its window should run to the end.
+    if f_idx == 0:
+        f_idx = len(raw)
 
     return i_idx, f_idx
 
@@ -944,7 +954,14 @@ def integrate_wvfs(my_runs, info, key, label, cut_label="", debug=False):
             # ~150ns of the rising edge. I_RANGE is still added as a small
             # extra margin before that crossing (mirrors the QDC's GATEPRE).
             rise_idx, decay_idx = find_baseline_cuts(ave[0])
-            if decay_idx - rise_idx <= 0:
+            # Only rise_idx matters here: the window LENGTH comes from F_RANGE,
+            # not from decay_idx. The old guard tested ``decay_idx - rise_idx``,
+            # so a missing decay crossing (find_baseline_cuts used to return 0,
+            # normal for wide LED pulses whose undershoot is off-record) wrongly
+            # triggered the fallback -- which anchors the window on the *peak*
+            # and drops the whole ~250 ns rising edge of every event. Guard on
+            # rise_idx alone.
+            if not 0 < rise_idx < len(ave[0]):
                 rprint(
                     "[yellow]WARNING: Invalid ChargeFixedRange anchor for RUN %s CH %s, REF %s -- falling back to AveWvf peak[/yellow]"
                     % (run, ch, label + ref)
