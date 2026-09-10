@@ -19,6 +19,14 @@ user_input, info = initialize_macro(
 QDC_DIVISOR = 128       # DPP-QDC rescaling of the gate integral for coarse gain X1
 E_CHARGE = 1.602e-19    # C
 
+# FIT selects the calibration model: "gaussian" (independent train, the gain is the
+# median separation between centres) or "gaussian_spaced" (linked spacing, the gain
+# is a fitted parameter and comes back through the info dict). Read straight from the
+# yaml rather than through opt_selector, which prompts: this macro takes no other
+# option from there, and an extra prompt would be noise.
+FIT_MODEL = read_yaml_file("options", path=f"{root}/config/",
+                           debug=user_input["debug"]).get("FIT", "gaussian")
+
 my_runs = load_npy(
     np.asarray(user_input["runs"]).astype(str),
     np.asarray(user_input["channels"]).astype(str),
@@ -124,9 +132,15 @@ for run, ch in product(my_runs["NRun"], my_runs["NChannel"]):
             align="mid",
             zorder=1,
         )
+        fit_info = {}
         try:
             popt, pcov = calibration_fit_plot(
-                ax, counts, bins, OPT={"SHOW_THRESHOLD": False}, debug=user_input["debug"]
+                ax, counts, bins,
+                # Only FIT is taken from the options: 0TCalQDC has always run the
+                # peak finder on its built-in defaults, and forwarding the rest of
+                # options.yml here would silently move every published gain.
+                OPT={"SHOW_THRESHOLD": False, "FIT": FIT_MODEL},
+                debug=user_input["debug"], info=fit_info,
             )
         except (RuntimeError, ValueError, IndexError, TypeError) as e:
             popt = []
@@ -140,8 +154,14 @@ for run, ch in product(my_runs["NRun"], my_runs["NChannel"]):
             good = (seps > 0.5 * np.median(seps)) & (seps < 1.5 * np.median(seps))
             if good.any():
                 seps = seps[good]
-            gain_qdc = np.median(seps)
-            gain_qdc_err = np.std(seps) / np.sqrt(len(seps))
+            if fit_info.get("fit") == "gaussian_spaced":
+                # The spaced train fits the gain directly; its centres are equally
+                # spaced by construction, so np.std(seps) would be exactly zero.
+                gain_qdc = fit_info["gain"]
+                gain_qdc_err = fit_info["gain_err"]
+            else:
+                gain_qdc = np.median(seps)
+                gain_qdc_err = np.std(seps) / np.sqrt(len(seps))
             snr_qdc = spe_snr(popt)
             ge_qdc = gain_qdc * QDC_DIVISOR * adc2C / E_CHARGE
             ge_qdc_err = gain_qdc_err * QDC_DIVISOR * adc2C / E_CHARGE
