@@ -1346,3 +1346,275 @@ def tau_fit(info, labels, raw, raw_x, fit_range, i_param={}, OPT:Optional[dict]=
         [zeros_aux, tau_slow_profile(raw_x[: buffer2 - buffer1], *popt), zeros_aux2]
     )
     return aux, raw, popt, perr, labels2
+
+
+# ================================================================================================================================================#
+# Gaussian train with linked spacing: the gain is a single fitted parameter.                                                                      #
+# ================================================================================================================================================#
+def gaussian_train_spaced(x, mu0, gain, sigma0, sigma1, *amps):
+    """Train of gaussians whose centres are forced onto a regular grid.
+
+    Unlike :func:`gaussian_train`, which lets every centre float independently,
+    here the peak positions and widths follow the physics of an SPE spectrum:
+
+    .. math::
+        \\mu_n = \\mu_0 + n\\,g, \\qquad
+        \\sigma_n = \\sqrt{\\sigma_0^2 + n\\,\\sigma_1^2}
+
+    n photoelectrons deposit n times the charge, and the variance of a sum of n
+    independent avalanches is n times the single-avalanche variance on top of the
+    common electronic noise. The gain g is therefore **one parameter of the fit**,
+    determined by every peak at once, with its error from the covariance matrix.
+
+    The amplitudes are left free on purpose. A Poisson occupancy could be imposed,
+    but cross-talk and afterpulsing distort the occupancies, and a wrong amplitude
+    model would bias the spacing, which is precisely what is being measured. With
+    free amplitudes the gain comes only from the POSITIONS.
+
+    :param x: points where the model is evaluated.
+    :type x: nparray
+    :param mu0: centre of the pedestal (0 PE) peak.
+    :type mu0: float
+    :param gain: spacing between consecutive peaks, i.e. the gain.
+    :type gain: float
+    :param sigma0: width of the pedestal peak (electronic noise).
+    :type sigma0: float
+    :param sigma1: per-PE contribution to the width.
+    :type sigma1: float
+    :param amps: one free amplitude per peak.
+    :type amps: float
+
+    :return: the model evaluated at x.
+    :rtype: nparray
+    """
+
+    x = np.asarray(x, dtype=float)
+    y = np.zeros_like(x)
+    for n, A in enumerate(amps):
+        s = np.sqrt(sigma0 * sigma0 + n * sigma1 * sigma1)
+        y += A * np.exp(-0.5 * ((x - (mu0 + n * gain)) / s) ** 2)
+    return y
+
+
+def seed_gain_autocorr(centers, counts, gmin, gmax):
+    """Estimates the gain from the autocorrelation of the spectrum.
+
+    An SPE spectrum is quasi-periodic with period equal to the gain, so its
+    autocorrelation peaks at that lag. Used as one seed among many: on its own it
+    hops between harmonics too easily.
+
+    :param centers: bin centres of the histogram.
+    :type centers: nparray
+    :param counts: bin contents of the histogram.
+    :type counts: nparray
+    :param gmin: smallest gain to consider.
+    :type gmin: float
+    :param gmax: largest gain to consider.
+    :type gmax: float
+
+    :return: the estimated gain, or None if the range is degenerate.
+    :rtype: float or None
+    """
+
+    y = counts - counts.mean()
+    ac = np.correlate(y, y, mode="full")[len(y) - 1:]
+    dx = centers[1] - centers[0]
+    lo, hi = max(1, int(gmin / dx)), min(len(ac) - 1, int(gmax / dx))
+    if hi <= lo:
+        return None
+    return float((lo + int(np.argmax(ac[lo:hi]))) * dx)
+
+
+def _has_empty_sublattice(amps, kmax=4, frac=0.05):
+    """Detects a fit whose period is an integer fraction of the true one.
+
+    If the gain is really g but the train was fitted with period g/k, the peaks
+    that fall between the real ones come out empty: keeping only every k-th
+    amplitude then accounts for essentially all the content. That signature is
+    unambiguous and, unlike the chi2, it is not biased. A train of period g/k is a
+    strictly more flexible model -- it contains the period-g one as the special
+    case where the intermediate amplitudes vanish -- so it can always match or
+    beat the chi2 of the fundamental, and comparing them by chi2 alone favours the
+    harmonic by construction.
+
+    :param amps: fitted amplitudes, in peak order.
+    :type amps: list or nparray
+    :param kmax: largest harmonic order to test for.
+    :type kmax: int
+    :param frac: content allowed outside the sub-lattice for it to count as empty.
+    :type frac: float
+
+    :return: True if the amplitudes sit on a sub-lattice.
+    :rtype: bool
+    """
+
+    a = np.asarray(amps, dtype=float)
+    if a.size < 4 or a.max() <= 0:
+        return False
+    total = a.sum()
+    if total <= 0:
+        return False
+    for k in range(2, kmax + 1):
+        if a.size < 2 * k:
+            continue
+        for off in range(k):
+            if a[off::k].sum() > (1.0 - frac) * total:
+                return True
+    return False
+
+
+def _gaussian_train_spaced_fit_one(counts, centers, g0, mu0, n_peaks_max):
+    """Single fit of the spaced train from one (gain, pedestal) seed. Internal."""
+
+    n = int(np.clip((centers[-1] - mu0) / g0 + 1, 2, n_peaks_max))
+
+    s0, s1 = 0.30 * g0, 0.20 * g0
+    amps = [max(counts[int(np.argmin(np.abs(centers - (mu0 + k * g0))))], 1.0)
+            for k in range(n)]
+    p0 = [mu0, g0, s0, s1] + amps
+    lo = [mu0 - 0.5 * g0, 0.5 * g0, 1e-6, 0.0] + [0.0] * n
+    hi = [mu0 + 0.5 * g0, 1.5 * g0, 2 * g0, 2 * g0] + [10 * max(counts)] * n
+
+    sigma = np.sqrt(np.maximum(counts, 1.0))
+    try:
+        popt, pcov = curve_fit(gaussian_train_spaced, centers, counts, p0=p0,
+                               sigma=sigma, bounds=(lo, hi), maxfev=20000)
+    except Exception:                                                   # noqa: BLE001
+        return None
+    perr = np.sqrt(np.diag(pcov))
+    resid = (counts - gaussian_train_spaced(centers, *popt)) / sigma
+    ndof = max(len(counts) - len(popt), 1)
+    a = np.asarray(popt[4:])
+    # Only peaks whose centre falls INSIDE the data range count: peaks pushed out
+    # have a free amplitude that never enters the chi2, so counting them would let
+    # the fit inflate the gain for free.
+    mus = popt[0] + np.arange(len(a)) * popt[1]
+    inside = (mus >= centers[0]) & (mus <= centers[-1])
+    return dict(gain=float(popt[1]), gain_err=float(perr[1]), mu0=float(popt[0]),
+                sigma0=float(abs(popt[2])), sigma1=float(abs(popt[3])),
+                amps=[float(x) for x in a], n_peaks=n,
+                n_used=int(((a > 0.02 * a.max()) & inside).sum()),
+                chi2ndof=float(np.sum(resid ** 2) / ndof), gain_seed=float(g0))
+
+
+def gaussian_train_spaced_fit(counts, bins, n_peaks_max=20, gain_seed=None,
+                              chi2_tol=1.10, min_used=3, debug=False):
+    """Fits :func:`gaussian_train_spaced` to a charge histogram.
+
+    Must be given the RAW histogram (counts, bins), not an interpolated version:
+    the per-bin uncertainty is taken as sqrt(counts), so interpolating first would
+    fabricate the statistics and the gain error would be meaningless.
+
+    Two failure modes are handled explicitly.
+
+    **Harmonics.** A train of period g/2 with the odd amplitudes at zero describes
+    the same data as one of period g, so the chi2 alone cannot separate harmonics
+    and a single-seed fit drops into them often (the autocorrelation seed is the
+    worst offender). The fit is therefore launched from a grid of seeds and, among
+    the solutions whose chi2/ndof lies within chi2_tol of the best, the one with
+    the LARGEST gain is kept -- the fundamental. min_used guards the other end:
+    without it the largest-gain rule overshoots, covering the range with two broad
+    gaussians that the chi2 barely punishes because most bins are empty.
+
+    **Suppressed pedestal.** With bright sources the 1 PE peak can be taller than
+    the pedestal, so seeding mu0 at the tallest bin starts the train one gain off.
+    Each gain seed is therefore also tried shifted down by one and two gains.
+
+    :param counts: bin contents of the histogram.
+    :type counts: nparray
+    :param bins: bin edges of the histogram.
+    :type bins: nparray
+    :param n_peaks_max: largest number of peaks the model may use.
+    :type n_peaks_max: int
+    :param gain_seed: if given, the only gain seed tried (e.g. the QDC gain).
+    :type gain_seed: float or None
+    :param chi2_tol: solutions within this factor of the best chi2/ndof are ties.
+    :type chi2_tol: float
+    :param min_used: significant peaks required for a solution to be eligible.
+    :type min_used: int
+    :param debug: if True, it will display the debug messages.
+    :type debug: bool
+
+    :return: dict with gain, gain_err, mu0, sigma0, sigma1, amps and fit quality,
+             or None if no seed converged.
+    :rtype: dict or None
+    """
+
+    counts = np.asarray(counts, dtype=float)
+    centers = 0.5 * (bins[1:] + bins[:-1])
+
+    # Trim the dead tails before fitting. A generous percentile upstream can leave a
+    # large empty stretch inside the range, and peaks parked there cost the chi2
+    # almost nothing, which is precisely what lets the largest-gain tie-break
+    # overshoot. Trimming here keeps the result independent of how the caller binned.
+    if counts.max() > 0:
+        sig = np.flatnonzero(counts > 0.005 * counts.max())
+        if len(sig) > 1:
+            margin = max(2, int(0.02 * len(counts)))
+            i0 = max(int(sig[0]) - margin, 0)
+            i1 = min(int(sig[-1]) + margin, len(counts) - 1)
+            counts, centers = counts[i0:i1 + 1], centers[i0:i1 + 1]
+
+    span = centers[-1] - centers[0]
+
+    if gain_seed is not None:
+        seeds = [gain_seed]
+    else:
+        seeds = list(np.linspace(span / 12, span / 2, 24))
+        ac = seed_gain_autocorr(centers, counts, span / 12, span / 2)
+        if ac:
+            seeds.append(ac)
+
+    lowthird = centers < centers[0] + span / 3
+    mu_top = float(centers[lowthird][int(np.argmax(counts[lowthird]))])
+
+    res = []
+    for sd in seeds:
+        for k in (0, 1, 2):
+            mu = mu_top - k * sd
+            if mu < centers[0]:
+                continue
+            r = _gaussian_train_spaced_fit_one(counts, centers, sd, mu, n_peaks_max)
+            if r:
+                res.append(r)
+    if not res:
+        return None
+    # Drop the harmonics before comparing chi2: they are a more flexible model and
+    # would win on chi2 alone. Fall back to the full set if nothing survives.
+    genuine = [r for r in res if not _has_empty_sublattice(r["amps"])]
+    if genuine:
+        res = genuine
+    best = min(r["chi2ndof"] for r in res)
+    ok = [r for r in res if r["chi2ndof"] <= chi2_tol * best
+          and r["n_used"] >= min_used]
+    if not ok:                       # nobody meets the peak minimum: relax it
+        ok = [r for r in res if r["chi2ndof"] <= chi2_tol * best]
+    out = max(ok, key=lambda r: r["gain"])   # largest period among equivalent fits
+    out["n_seeds"] = len(res)
+    out["chi2_best"] = float(best)
+    if debug:
+        rprint("[cyan]    %d seeds, best chi2/ndof %.2f, chosen gain=%.3f "
+               "(chi2/ndof %.2f)[/cyan]"
+               % (len(res), best, out["gain"], out["chi2ndof"]))
+    return out
+
+
+def spaced_train_to_popt(fit):
+    """Expands a :func:`gaussian_train_spaced_fit` result into the flat
+    (centre, height, width) triplets that :func:`gaussian_train` uses.
+
+    Lets the spaced fit be dropped in wherever a gaussian-train popt is expected
+    (spe_snr, xtalk_fit_plot, the calibration ymls) without touching any of them.
+
+    :param fit: the dict returned by gaussian_train_spaced_fit.
+    :type fit: dict
+
+    :return: popt in gaussian_train layout.
+    :rtype: list
+    """
+
+    popt = []
+    for n, A in enumerate(fit["amps"]):
+        popt += [fit["mu0"] + n * fit["gain"], A,
+                 float(np.sqrt(fit["sigma0"] ** 2 + n * fit["sigma1"] ** 2))]
+    return popt
