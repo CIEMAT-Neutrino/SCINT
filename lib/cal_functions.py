@@ -32,6 +32,9 @@ from .fig_config import figure_features, add_grid
 from .fit_functions import (
     gaussian_train_fit,
     gaussian_train,
+    gaussian_train_spaced,
+    gaussian_train_spaced_fit,
+    spaced_train_to_popt,
     pmt_spe_fit,
     gaussian_fit,
     gaussian,
@@ -194,7 +197,9 @@ def calibrate(my_runs, info, keys, OPT={}, save=False, debug=False):
             fig_cal.supylabel("Counts")
             add_grid(ax_cal)
 
-            popt, pcov = calibration_fit_plot(ax_cal, counts, bins, OPT, debug=debug)
+            fit_info = {}
+            popt, pcov = calibration_fit_plot(ax_cal, counts, bins, OPT,
+                                              debug=debug, info=fit_info)
             data = {(run, ch, key): {"CALIB": {"popt": popt, "pcov": pcov}}}
             if check_key(OPT, "SHOW") == True and OPT["SHOW"] == True:
                 plt.show()
@@ -231,7 +236,13 @@ def calibrate(my_runs, info, keys, OPT={}, save=False, debug=False):
                 save_figures(fig_cal, fig_xt, (run, ch, key), save_path, debug=debug)
 
             try:
-                my_runs[run][ch]["Gain"] = popt[3] - abs(popt[0])
+                if fit_info.get("fit") == "gaussian_spaced":
+                    # The spacing is a fitted parameter, so the gain is read off the
+                    # fit instead of being taken as the pedestal-to-1PE distance.
+                    my_runs[run][ch]["Gain"] = fit_info["gain"]
+                    my_runs[run][ch]["GainErr"] = fit_info["gain_err"]
+                else:
+                    my_runs[run][ch]["Gain"] = popt[3] - abs(popt[0])
                 my_runs[run][ch]["AnaMaxChargeNoise"] = (
                     popt[0] + (popt[3] - popt[0]) / 2
                 )
@@ -258,8 +269,22 @@ def calibrate(my_runs, info, keys, OPT={}, save=False, debug=False):
     return calibration
 
 
-def calibration_fit_plot(ax_cal, counts, bins, OPT, debug=False):
+def calibration_fit_plot(ax_cal, counts, bins, OPT, debug=False, info=None):
     """This function performs the calibration fit and plots the results.
+
+    Two models are available, selected with ``OPT["FIT"]``:
+
+    * ``"gaussian"`` (default): a train of independent gaussians
+      (:func:`gaussian_train_fit`). The caller derives the gain from the peak
+      centres, typically as the median separation between consecutive ones.
+    * ``"gaussian_spaced"``: a train whose spacing is a single fitted parameter
+      (:func:`gaussian_train_spaced_fit`). Here the gain and its error come
+      straight from the fit, so the caller must read them from ``info`` rather
+      than re-deriving them: the synthesised centres are equally spaced by
+      construction and the spread between separations is identically zero.
+
+    ``info``, when given, is filled in with the model actually used and, for the
+    spaced train, with the fitted gain and fit quality.
     
     :param ax_cal: axis to plot the calibration fit.
     :type ax_cal: matplotlib axis
@@ -306,17 +331,42 @@ def calibration_fit_plot(ax_cal, counts, bins, OPT, debug=False):
         peak_idx = peak_idx[:6]
         valley_idx = valley_idx[:6]
     
-    popt, pcov = gaussian_train_fit(
-        ax_cal,
-        x=x,
-        y=y,
-        y_intrp=y_intrp,
-        peak_idx=peak_idx,
-        valley_idx=valley_idx,
-        params=new_params,
-        debug=debug,
-    )
-    ax_cal.plot(x, gaussian_train(x, *popt), label="Final fit", color="red", lw=1, zorder=2)
+    if new_params["FIT"] == "gaussian_spaced":
+        # The RAW histogram goes in, never the interpolated y: the per-bin error is
+        # sqrt(counts), so interpolating first would fabricate the statistics.
+        sp = gaussian_train_spaced_fit(counts, bins, debug=debug)
+        if sp is None:
+            raise RuntimeError("spaced gaussian train fit did not converge")
+        popt = spaced_train_to_popt(sp)
+        pcov = np.zeros((len(popt), len(popt)))
+        if info is not None:
+            info.update(
+                fit="gaussian_spaced",
+                gain=sp["gain"],
+                gain_err=sp["gain_err"],
+                chi2ndof=sp["chi2ndof"],
+                n_used=sp["n_used"],
+            )
+        ax_cal.plot(
+            x,
+            gaussian_train_spaced(x, sp["mu0"], sp["gain"], sp["sigma0"],
+                                  sp["sigma1"], *sp["amps"]),
+            label="Final fit (spaced train)", color="red", lw=1, zorder=2,
+        )
+    else:
+        popt, pcov = gaussian_train_fit(
+            ax_cal,
+            x=x,
+            y=y,
+            y_intrp=y_intrp,
+            peak_idx=peak_idx,
+            valley_idx=valley_idx,
+            params=new_params,
+            debug=debug,
+        )
+        if info is not None:
+            info.update(fit="gaussian")
+        ax_cal.plot(x, gaussian_train(x, *popt), label="Final fit", color="red", lw=1, zorder=2)
 
     if check_key(OPT, "LEGEND") == True and OPT["LEGEND"] == True:
         ax_cal.legend()
