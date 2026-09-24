@@ -148,3 +148,6 @@ dmypy.json
 
 # Pyre type checker
 .pyre/
+
+# Enlace a los datos en choozdsk01
+/SCINT
