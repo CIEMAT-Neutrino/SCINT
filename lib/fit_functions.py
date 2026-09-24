@@ -1497,6 +1497,48 @@ def _gaussian_train_spaced_fit_one(counts, centers, g0, mu0, n_peaks_max):
                 chi2ndof=float(np.sum(resid ** 2) / ndof), gain_seed=float(g0))
 
 
+def _drop_ghost_pedestal(fit, lo, hi, thr=0.30):
+    """Removes the empty 'ghost' peaks the comb sometimes places before the pedestal.
+
+    The shifted seeds (mu_top - k*gain, needed when the pedestal is not the tallest
+    peak) occasionally leave the comb's n=0 one or two gains BELOW the real pedestal,
+    with an amplitude of ~0 (0.1-8 % of the maximum in 48 June/July spectra, against
+    77-100 % for a real pedestal). The gain is unaffected, but sigma0 becomes the
+    width of an empty peak and every S/N built from it comes out inflated.
+
+    The pedestal is taken as the first peak whose amplitude is >= thr of the largest
+    amplitude, counting only peaks centred inside [lo, hi] (a peak parked beyond the
+    data has an unconstrained amplitude that can blow up and would set the scale).
+    The fitted curve is IDENTICAL after reindexing: mu0 -> mu0 + k*gain,
+    sigma0 -> sqrt(sigma0^2 + k*sigma1^2), amps -> amps[k:].
+
+    :param fit: dict returned by the spaced train fit.
+    :type fit: dict
+    :param lo: lowest bin centre of the fitted histogram.
+    :type lo: float
+    :param hi: highest bin centre of the fitted histogram.
+    :type hi: float
+    :param thr: minimum relative amplitude of the pedestal.
+    :type thr: float
+
+    :return: the reindexed fit, with the number of dropped peaks in "k_shift".
+    :rtype: dict
+    """
+    amps = np.clip(np.asarray(fit["amps"], dtype=float), 0, None)
+    mus = fit["mu0"] + np.arange(len(amps)) * fit["gain"]
+    inside = (mus >= lo) & (mus <= hi)
+    ref = amps[inside].max() if inside.any() and amps[inside].max() > 0 else amps.max()
+    k = next((i for i in range(len(amps)) if inside[i] and amps[i] >= thr * ref), 0)
+    fit = dict(fit)
+    if k:
+        fit["mu0"] = fit["mu0"] + k * fit["gain"]
+        fit["sigma0"] = float(np.sqrt(fit["sigma0"] ** 2 + k * fit["sigma1"] ** 2))
+        fit["amps"] = list(fit["amps"][k:])
+        fit["n_peaks"] = len(fit["amps"])
+    fit["k_shift"] = int(k)
+    return fit
+
+
 def gaussian_train_spaced_fit(counts, bins, n_peaks_max=20, gain_seed=None,
                               chi2_tol=1.10, min_used=3, debug=False):
     """Fits :func:`gaussian_train_spaced` to a charge histogram.
@@ -1592,6 +1634,7 @@ def gaussian_train_spaced_fit(counts, bins, n_peaks_max=20, gain_seed=None,
     out = max(ok, key=lambda r: r["gain"])   # largest period among equivalent fits
     out["n_seeds"] = len(res)
     out["chi2_best"] = float(best)
+    out = _drop_ghost_pedestal(out, centers[0], centers[-1])
     if debug:
         rprint("[cyan]    %d seeds, best chi2/ndof %.2f, chosen gain=%.3f "
                "(chi2/ndof %.2f)[/cyan]"
